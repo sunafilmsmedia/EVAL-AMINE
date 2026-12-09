@@ -295,7 +295,6 @@ export default function ContactForm({ answers, verdict, onSubmitted, gated }: Pr
           value={phone}
           onChange={setPhone}
           placeholder="(514) 555-1234"
-          helper="Vous recevrez un code par texto pour confirmer votre numéro."
         />
       </div>
 
