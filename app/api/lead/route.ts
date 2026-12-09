@@ -3,6 +3,11 @@ import { computeScoring } from "@/lib/scoring";
 import { REGIONS } from "@/lib/regions";
 import { BRAND } from "@/lib/brand";
 import type { Answers, LeadPayload, LeadType } from "@/lib/types";
+import {
+  isValidVerificationToken,
+  isVerificationEnabled,
+  normalizePhone,
+} from "@/lib/phoneVerification";
 
 export const runtime = "nodejs";
 
@@ -13,6 +18,8 @@ interface IncomingBody extends Partial<LeadPayload> {
   fbclid?: string;
   fbc?: string;
   fbp?: string;
+  // Jeton signé renvoyé par /api/verify-phone/check
+  verificationToken?: string;
 }
 
 export async function POST(req: Request) {
@@ -30,6 +37,24 @@ export async function POST(req: Request) {
     return NextResponse.json(
       { stored: false, error: "Missing required fields" },
       { status: 400 }
+    );
+  }
+
+  // Numéro normalisé (+1XXXXXXXXXX) — refuse les faux numéros évidents.
+  const phoneE164 = normalizePhone(phone ?? "");
+  if (!phoneE164) {
+    return NextResponse.json(
+      { stored: false, error: "Ce numéro ne semble pas valide. Entrez un numéro à 10 chiffres." },
+      { status: 422 }
+    );
+  }
+
+  // Vérification SMS obligatoire dès que Twilio est configuré.
+  const verificationRequired = isVerificationEnabled();
+  if (verificationRequired && !isValidVerificationToken(body.verificationToken, phoneE164)) {
+    return NextResponse.json(
+      { stored: false, error: "Confirmez votre numéro avec le code reçu par texto.", needsVerification: true },
+      { status: 403 }
     );
   }
 
@@ -76,7 +101,8 @@ export async function POST(req: Request) {
     firstName,
     lastName,
     fullName,
-    phone: phone ?? "",
+    phone: phoneE164,
+    phoneVerified: verificationRequired,
     email,
 
     // Segmentation jour/nuit (heure Québec)
@@ -111,7 +137,7 @@ export async function POST(req: Request) {
     wantsToSwitch: answers.wantsToSwitch ?? false,
 
     // Données brutes
-    lead: { firstName, lastName, phone, email },
+    lead: { firstName, lastName, phone: phoneE164, email },
     scoring: scoring
       ? { score: scoring.score, verdict: scoring.verdict }
       : null,

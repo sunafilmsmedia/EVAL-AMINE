@@ -43,6 +43,20 @@ export default function ContactForm({ answers, verdict, onSubmitted, gated }: Pr
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Vérification du téléphone par SMS (après les coordonnées).
+  const [verifyPhase, setVerifyPhase] = useState(false);
+  const [maskedPhone, setMaskedPhone] = useState("");
+  const [code, setCode] = useState("");
+  const [sendingCode, setSendingCode] = useState(false);
+  const [checkingCode, setCheckingCode] = useState(false);
+  const [resendIn, setResendIn] = useState(0);
+
+  useEffect(() => {
+    if (resendIn <= 0) return;
+    const t = setTimeout(() => setResendIn((s) => s - 1), 1000);
+    return () => clearTimeout(t);
+  }, [resendIn]);
+
   // Étape « coordonnées » : le formulaire de contact est affiché.
   useEffect(() => {
     trackStep("coordonnees");
@@ -57,13 +71,73 @@ export default function ContactForm({ answers, verdict, onSubmitted, gated }: Pr
       return setError("Format de courriel invalide.");
     }
     if (!phone.trim()) return setError("Votre téléphone est requis.");
-    // Validation téléphone : au moins 10 chiffres (Amérique du Nord)
-    const digits = phone.replace(/\D/g, "");
-    if (digits.length < 10) {
-      return setError("Numéro de téléphone invalide.");
+    // Validation téléphone : 10 chiffres valides (Amérique du Nord)
+    if (!isPlausiblePhone(phone)) {
+      return setError("Numéro de téléphone invalide. Entrez un numéro à 10 chiffres.");
     }
     if (!consent) return setError("Merci de cocher la case de consentement.");
 
+    await requestCode("sms");
+  };
+
+  // Envoie le code par texto (ou appel). Si Twilio n'est pas configuré,
+  // le serveur répond `skipped` et on soumet directement.
+  const requestCode = async (channel: "sms" | "call") => {
+    setSendingCode(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/verify-phone/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone: phone.trim(), channel }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setError(data.error ?? "Impossible d'envoyer le code. Vérifiez votre numéro.");
+        return;
+      }
+      if (data.skipped) {
+        await submitLead();
+        return;
+      }
+      setMaskedPhone(data.maskedPhone ?? phone.trim());
+      setCode("");
+      setVerifyPhase(true);
+      setResendIn(30);
+      trackStep("verification_tel");
+    } catch {
+      setError("Une erreur est survenue. Réessayez dans quelques secondes.");
+    } finally {
+      setSendingCode(false);
+    }
+  };
+
+  // Valide le code, puis soumet le lead avec le jeton signé.
+  const checkCode = async (value: string) => {
+    if (checkingCode) return;
+    setCheckingCode(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/verify-phone/check", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone: phone.trim(), code: value }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setError(data.error ?? "Ce code n'est pas le bon.");
+        setCode("");
+        return;
+      }
+      await submitLead(data.verificationToken);
+    } catch {
+      setError("Une erreur est survenue. Réessayez dans quelques secondes.");
+    } finally {
+      setCheckingCode(false);
+    }
+  };
+
+  const submitLead = async (verificationToken?: string) => {
     setSubmitting(true);
     try {
       // Mode gated : la personne s'est engagée à recevoir l'analyse
@@ -84,10 +158,19 @@ export default function ContactForm({ answers, verdict, onSubmitted, gated }: Pr
           consent,
           answers,
           leadType,
+          verificationToken,
           ...getFbData(),
         }),
       });
       const data = await res.json();
+
+      // Refusé par le serveur (numéro non vérifié ou invalide) : pas de Lead.
+      if (!res.ok) {
+        setError(data.error ?? "Une erreur est survenue. Réessayez dans quelques secondes.");
+        if (data.needsVerification) setVerifyPhase(false);
+        setSubmitting(false);
+        return;
+      }
 
       // Meta Pixel — Lead standard avec Advanced Matching
       trackLeadWithMatching(
@@ -155,6 +238,29 @@ export default function ContactForm({ answers, verdict, onSubmitted, gated }: Pr
           : "Recevez votre plan personnalisé pour vendre votre propriété."}
       </p>
 
+      {verifyPhase ? (
+        <VerifyBlock
+          maskedPhone={maskedPhone}
+          code={code}
+          checking={checkingCode || submitting}
+          resendIn={resendIn}
+          sendingCode={sendingCode}
+          error={error}
+          onChange={(v) => {
+            setCode(v);
+            setError(null);
+            if (v.length === 6) checkCode(v);
+          }}
+          onConfirm={() => checkCode(code)}
+          onResend={(channel) => requestCode(channel)}
+          onEditPhone={() => {
+            setVerifyPhase(false);
+            setCode("");
+            setError(null);
+          }}
+        />
+      ) : (
+      <>
       <div className="mt-6 space-y-3">
         <Field
           label="Courriel"
@@ -188,8 +294,8 @@ export default function ContactForm({ answers, verdict, onSubmitted, gated }: Pr
           autoComplete="tel"
           value={phone}
           onChange={setPhone}
-          placeholder="(819) 555-0123"
-          helper="Pour qu'un courtier puisse vous joindre rapidement."
+          placeholder="(514) 555-1234"
+          helper="Vous recevrez un code par texto pour confirmer votre numéro."
         />
       </div>
 
@@ -233,7 +339,7 @@ export default function ContactForm({ answers, verdict, onSubmitted, gated }: Pr
       <button
         type="button"
         onClick={handleSubmit}
-        disabled={submitting}
+        disabled={submitting || sendingCode}
         className="
           mt-6 w-full
           inline-flex items-center justify-center gap-2
@@ -246,9 +352,9 @@ export default function ContactForm({ answers, verdict, onSubmitted, gated }: Pr
           transition-all
         "
       >
-        {submitting ? (
+        {submitting || sendingCode ? (
           <>
-            <Spinner /> Envoi en cours…
+            <Spinner /> {sendingCode ? "Envoi du code…" : "Envoi en cours…"}
           </>
         ) : (
           <>
@@ -263,7 +369,113 @@ export default function ContactForm({ answers, verdict, onSubmitted, gated }: Pr
           </>
         )}
       </button>
+      </>
+      )}
     </motion.section>
+  );
+}
+
+function isPlausiblePhone(value: string): boolean {
+  let d = value.replace(/\D/g, "");
+  if (d.length === 11 && d.startsWith("1")) d = d.slice(1);
+  return d.length === 10 && /^[2-9]\d{2}[2-9]/.test(d);
+}
+
+interface VerifyBlockProps {
+  maskedPhone: string;
+  code: string;
+  checking: boolean;
+  resendIn: number;
+  sendingCode: boolean;
+  error: string | null;
+  onChange: (v: string) => void;
+  onConfirm: () => void;
+  onResend: (channel: "sms" | "call") => void;
+  onEditPhone: () => void;
+}
+
+function VerifyBlock({
+  maskedPhone,
+  code,
+  checking,
+  resendIn,
+  sendingCode,
+  error,
+  onChange,
+  onConfirm,
+  onResend,
+  onEditPhone,
+}: VerifyBlockProps) {
+  const linkCls =
+    "text-slate-400 underline-offset-4 hover:underline hover:text-[var(--color-brand-100)] disabled:opacity-50 disabled:no-underline transition-colors";
+  return (
+    <div className="mt-6">
+      <p className="text-sm sm:text-base text-[var(--color-brand-100)]">
+        Confirmez votre numéro
+      </p>
+      <p className="mt-1 text-sm text-slate-400 leading-relaxed">
+        Nous venons de vous envoyer un code à 6 chiffres au {maskedPhone}. Entrez-le pour
+        recevoir votre analyse.
+      </p>
+      <input
+        autoFocus
+        type="text"
+        inputMode="numeric"
+        autoComplete="one-time-code"
+        pattern="[0-9]*"
+        maxLength={6}
+        disabled={checking}
+        value={code}
+        onChange={(e) => onChange(e.target.value.replace(/\D/g, "").slice(0, 6))}
+        placeholder="••••••"
+        aria-label="Code de vérification"
+        className="
+          mt-4 w-full glass-card rounded-xl px-4 py-4
+          text-center text-3xl tracking-[0.6em]
+          text-[var(--color-brand-100)] placeholder:text-slate-400/50
+          disabled:opacity-60 transition-colors
+        "
+      />
+
+      {error && <p className="mt-3 text-sm text-rose-600 text-center">{error}</p>}
+
+      <button
+        type="button"
+        onClick={onConfirm}
+        disabled={code.length !== 6 || checking}
+        className="
+          mt-5 w-full
+          inline-flex items-center justify-center gap-2
+          px-6 py-4 rounded-full text-base font-semibold
+          bg-gradient-to-b from-[var(--color-gold-soft)] to-[var(--color-gold)]
+          text-white
+          shadow-[0_15px_40px_-10px_rgba(102,0,0,0.5)]
+          disabled:opacity-60 disabled:cursor-not-allowed
+          transition-all
+        "
+      >
+        {checking ? (
+          <>
+            <Spinner /> Vérification…
+          </>
+        ) : (
+          "Confirmer mon numéro"
+        )}
+      </button>
+
+      <div className="mt-4 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-xs sm:text-sm">
+        <button type="button" onClick={() => onResend("sms")} disabled={resendIn > 0 || sendingCode} className={linkCls}>
+          {resendIn > 0 ? `Renvoyer le code (${resendIn} s)` : "Renvoyer le code"}
+        </button>
+        <button type="button" onClick={() => onResend("call")} disabled={resendIn > 0 || sendingCode} className={linkCls}>
+          Recevoir un appel à la place
+        </button>
+        <button type="button" onClick={onEditPhone} className={linkCls}>
+          Modifier mon numéro
+        </button>
+      </div>
+      <p className="mt-3 text-[11px] text-slate-500 text-center">Le code expire dans 10 minutes.</p>
+    </div>
   );
 }
 
